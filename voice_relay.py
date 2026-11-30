@@ -13,15 +13,19 @@ It returns JSON:
 
     {"text": "...", "threadId": "...", "url": "t3code://threads/<env>/<thread>"}
 
-The url opens the thread in the T3 iOS app. Configuration comes from the
-environment; .env.example and README.md list every variable.
+The url opens the thread in the T3 iOS app. Configuration comes from .env
+next to this script, or from the environment, which wins; .env.example and
+README.md list every variable.
 
-Usage: ./voice_relay.py
+Usage:
+    ./voice_relay.py           run the relay
+    ./voice_relay.py install   install and start it as a systemd user service
 """
 
 import hmac
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -29,9 +33,25 @@ import tempfile
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import quote
 
 import imageio_ffmpeg
+
+SCRIPT = Path(__file__).resolve()
+SERVICE = Path.home() / ".config/systemd/user/voice-relay.service"
+
+
+def load_env_file(path: Path) -> None:
+    """KEY=VALUE lines from .env into the environment, without overriding a
+    variable that is already set. Blank lines and # comments are skipped."""
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
 
 
 def required(name: str) -> str:
@@ -39,10 +59,11 @@ def required(name: str) -> str:
     RELAY_SECRET would let every request in."""
     value = os.environ.get(name, "").strip()
     if not value:
-        sys.exit(f"Set {name} in the environment; see .env.example.")
+        sys.exit(f"Set {name} in {SCRIPT.parent / '.env'}; see .env.example.")
     return value
 
 
+load_env_file(SCRIPT.parent / ".env")
 T3_URL = os.environ.get("T3_URL", "http://localhost:3773")
 T3_TOKEN = required("T3_TOKEN")
 RELAY_SECRET = required("RELAY_SECRET")
@@ -181,7 +202,37 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, {"text": text, "threadId": THREAD_ID, "url": thread_url(environment_id, THREAD_ID)})
 
 
+def install() -> None:
+    """Writes the systemd user unit for this checkout and starts it. The
+    settings are already checked: the required ones are read on import."""
+    uv = shutil.which("uv")
+    if not uv:
+        sys.exit("uv not found on PATH; install it first: https://docs.astral.sh/uv/")
+    SERVICE.parent.mkdir(parents=True, exist_ok=True)
+    SERVICE.write_text(f"""[Unit]
+Description=Voice relay: voice memos from the iPhone to one T3 Code thread
+After=t3code.service
+
+[Service]
+ExecStart="{uv}" run --script "{SCRIPT}"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+""")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "--user", "enable", SERVICE.name], check=True)
+    # restart, not start, so a second install after `git pull` loads the new code.
+    subprocess.run(["systemctl", "--user", "restart", SERVICE.name], check=True)
+    print(f"Installed {SERVICE} and started it on port {PORT}.")
+
+
 def main() -> None:
+    if sys.argv[1:] == ["install"]:
+        return install()
+    if sys.argv[1:]:
+        sys.exit(__doc__)
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Voice relay on port {PORT}", flush=True)
     server.serve_forever()

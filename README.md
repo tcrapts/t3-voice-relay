@@ -29,26 +29,28 @@ never starts a thread of its own.
 
 ## Setup
 
-You need a Linux server with systemd and a running T3 Code server. Run the
-relay as the same user as T3, because `t3 thread send` signs in with that
-user's T3 data. The unit expects [uv](https://docs.astral.sh/uv/) at
-`~/.local/bin/uv`, where uv's installer puts it, and starts after
-`t3code.service`; adjust `ExecStart` and `After` in `voice-relay.service` if
-yours differ. The relay installs ffmpeg itself.
+You need a Linux server with systemd, a running T3 Code server and
+[uv](https://docs.astral.sh/uv/). Run the relay as the same user as T3, because
+`t3 thread send` signs in with that user's T3 data. The relay installs ffmpeg
+itself.
 
-### 1. Install the relay
+Run every command below from the folder you clone into.
+
+### 1. Get the code
 
 ```bash
-git clone https://github.com/tcrapts/t3-voice-relay ~/.local/share/voice-relay
-mkdir -p ~/.config/voice-relay ~/.config/systemd/user
-cp ~/.local/share/voice-relay/.env.example ~/.config/voice-relay/.env
-chmod 600 ~/.config/voice-relay/.env
-cp ~/.local/share/voice-relay/voice-relay.service ~/.config/systemd/user/
+git clone https://github.com/tcrapts/t3-voice-relay
+cd t3-voice-relay
 ```
 
 ### 2. Configure
 
-Fill in `~/.config/voice-relay/.env`:
+```bash
+cp .env.example .env
+chmod 600 .env
+```
+
+Fill in `.env`:
 
 - `T3_TOKEN`: a T3 token for the transcription, with only the scope
   `orchestration:operate`. Make one with
@@ -58,16 +60,18 @@ Fill in `~/.config/voice-relay/.env`:
 - `THREAD_ID`: the thread that gets your memos. `t3 thread list --project <path>`
   shows the ids of a project's threads.
 
-### 3. Start it
+### 3. Install and start
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now voice-relay.service
+./voice_relay.py install
 loginctl enable-linger "$USER"   # keep it running when you are logged out
 ```
 
-Check that it answers: `curl -X POST http://<server>:48765/voice` returns
-`{"error": "wrong secret"}`.
+`install` checks `.env`, writes the systemd user service `voice-relay.service`
+for this folder and starts it. Check that it answers:
+`curl -X POST http://<server>:48765/voice` returns `{"error": "wrong secret"}`.
+
+To try the relay without installing it, run `./voice_relay.py`.
 
 ### 4. Make the Shortcut
 
@@ -93,8 +97,8 @@ no `url`. Add a temporary *Show Result* after step 2 to see the error.
 
 ## Options
 
-All settings live in `~/.config/voice-relay/.env`;
-[.env.example](.env.example) lists them. Restart the relay after a change:
+All settings live in `.env`; [.env.example](.env.example) lists them. A
+variable in the environment wins over `.env`. Restart the relay after a change:
 `systemctl --user restart voice-relay.service`.
 
 | Variable          | Default                 | Meaning                                         |
@@ -119,9 +123,10 @@ The speech model is the one you choose in T3's voice settings.
   traffic. The Shortcuts app refuses HTTPS with a certificate from your own
   certificate authority, even when the iPhone trusts it.
 
-## Logs and stopping
+## Update, logs and stopping
 
 ```bash
+git pull && ./voice_relay.py install                # update
 journalctl --user -u voice-relay.service           # logs
 systemctl --user disable --now voice-relay.service  # stop
 ```

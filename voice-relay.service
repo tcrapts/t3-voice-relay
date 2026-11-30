@@ -1,0 +1,12 @@
+[Unit]
+Description=Voice relay: voice memos from the iPhone to one T3 Code thread
+After=t3code.service
+
+[Service]
+EnvironmentFile=%h/.config/voice-relay/.env
+ExecStart=%h/.local/bin/uv run --script %h/.local/share/voice-relay/voice_relay.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

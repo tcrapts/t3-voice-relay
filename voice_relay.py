@@ -13,7 +13,8 @@ It returns JSON:
 
     {"text": "...", "threadId": "...", "url": "t3code://threads/<env>/<thread>"}
 
-The url opens the thread in the T3 iOS app. Configuration comes from .env
+The url opens the thread in the T3 iOS app. On a failure it returns
+{"error": "...", "url": "..."}, so the Shortcut can still open the app. Configuration comes from .env
 next to this script, or from the environment, which wins; .env.example and
 README.md list every variable.
 
@@ -22,6 +23,7 @@ Usage:
     ./voice_relay.py install   install and start it as a systemd user service
 """
 
+import array
 import hmac
 import json
 import os
@@ -30,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -77,21 +80,59 @@ MAX_SECONDS = 300
 # Seconds for ffmpeg, a T3 request or `t3 thread send`, so a hung call never
 # holds a request.
 TIMEOUT = 120
+# Opens the T3 iOS app when the thread url is unknown.
+APP_URL = "t3code://"
 
 
 def to_pcm(audio: bytes) -> bytes:
-    """Any audio format ffmpeg reads, such as m4a, as 16 kHz mono float32."""
+    """Any audio format ffmpeg reads, such as m4a, as 16 kHz mono float32.
+
+    ffmpeg writes 16-bit samples, not float32: its resampler overshoots 1.0 on
+    a loud recording, and T3 rejects every float sample outside [-1, 1] with
+    "audio contains an invalid PCM sample". 16-bit output saturates instead."""
     with tempfile.NamedTemporaryFile() as source:
         source.write(audio)
         source.flush()
-        return subprocess.run(
+        return s16le_to_f32le(subprocess.run(
             [
                 imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-loglevel", "error",
                 "-i", source.name, "-t", str(MAX_SECONDS),
-                "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
+                "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
             ],
             check=True, capture_output=True, timeout=TIMEOUT,
-        ).stdout
+        ).stdout)
+
+
+def s16le_to_f32le(raw: bytes) -> bytes:
+    """16-bit little-endian samples as float32 little-endian in [-1, 1)."""
+    samples = array.array("h", raw[: len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    floats = array.array("f", (sample / 32768.0 for sample in samples))
+    if sys.byteorder == "big":
+        floats.byteswap()
+    return floats.tobytes()
+
+
+def mask(text: str) -> str:
+    """Text for the log or a reply, without the T3 token or the relay secret."""
+    for secret in (T3_TOKEN, RELAY_SECRET):
+        text = text.replace(secret, "***")
+    return text
+
+
+def t3_error(error: urllib.error.HTTPError) -> str:
+    """T3's status and error message, such as
+    "400 SpeechInvalidAudioError: audio contains an invalid PCM sample"."""
+    with error:
+        body = error.read().decode(errors="replace")
+    try:
+        detail = json.loads(body)
+        if isinstance(detail, dict):
+            body = ": ".join(str(detail[key]) for key in ("_tag", "message", "error") if detail.get(key)) or body
+    except ValueError:
+        pass
+    return f"{error.code} {body}"[:500]
 
 
 def t3_request(path: str, body: bytes | None = None) -> dict:
@@ -133,6 +174,19 @@ def thread_url(environment_id: str, thread_id: str) -> str:
     return f"t3code://threads/{quote(environment_id, safe='')}/{quote(thread_id, safe='')}"
 
 
+def environment_thread_url() -> str:
+    return thread_url(t3_request("/.well-known/t3/environment")["environmentId"], THREAD_ID)
+
+
+def fallback_url() -> str:
+    """The url of the thread for a failure; the T3 app itself when T3 does
+    not tell its environment."""
+    try:
+        return environment_thread_url()
+    except Exception:  # noqa: BLE001  any failure falls back to the app
+        return APP_URL
+
+
 class Handler(BaseHTTPRequestHandler):
     # Seconds a client may stay silent, so a slow client never holds a thread.
     timeout = 30
@@ -163,43 +217,62 @@ class Handler(BaseHTTPRequestHandler):
             pass
         return body
 
+    def fail(self, status: int, error: str, detail: str = "", url: str | None = None) -> None:
+        """A failure: the reason in the journal and JSON with `error` and a
+        `url`, so the Shortcut always has something to open. Without the
+        secret the url is the app's, so the reply reveals no thread."""
+        print(mask(f"Failed with {status}: {error}" + (f" ({detail})" if detail else "")), flush=True)
+        self.reply(status, {"error": mask(error), "url": url or fallback_url()})
+
     def do_POST(self) -> None:
         print(f"POST {self.path} from {self.client_address[0]}: {self.headers.get('Content-Type')}, "
               f"length {self.headers.get('Content-Length')}, {self.headers.get('Transfer-Encoding')}", flush=True)
         if self.path != "/voice":
-            return self.reply(404, {"error": "not found"})
+            return self.fail(404, "not found", url=APP_URL)
         secret = self.headers.get("X-Relay-Secret", "")
         if not hmac.compare_digest(secret.encode(), RELAY_SECRET.encode()):
-            return self.reply(401, {"error": "wrong secret"})
+            return self.fail(401, "wrong secret", url=APP_URL)
+        try:
+            self.relay()
+        except Exception as error:  # noqa: BLE001  the Shortcut still gets a url
+            self.fail(500, f"relay error: {error!r}"[:500], traceback.format_exc())
+
+    def relay(self) -> None:
         try:
             audio = self.read_body()
         except ValueError:
             audio = b""
         if not 0 < len(audio) <= MAX_UPLOAD_BYTES:
-            return self.reply(400, {"error": f"send the audio file as the body, at most {MAX_UPLOAD_BYTES >> 20} MB"})
+            return self.fail(400, f"send the audio file as the body, at most {MAX_UPLOAD_BYTES >> 20} MB")
         try:
             pcm = to_pcm(audio)
         except subprocess.CalledProcessError as error:
-            return self.reply(400, {"error": f"ffmpeg: {error.stderr.decode()[-500:]}"})
+            return self.fail(400, f"ffmpeg: {error.stderr.decode(errors='replace')[-500:]}")
         except subprocess.TimeoutExpired:
-            return self.reply(504, {"error": "ffmpeg timed out"})
+            return self.fail(504, "ffmpeg timed out")
         try:
             text = transcribe(pcm)
-            if not text:
-                return self.reply(422, {"error": "no speech recognized"})
+        except urllib.error.HTTPError as error:
+            return self.fail(502, f"T3 transcription failed: {t3_error(error)}")
+        except (OSError, KeyError, ValueError) as error:
+            return self.fail(502, f"T3 transcription failed: {error!r}"[:500])
+        if not text:
+            return self.fail(422, "no speech recognized")
+        try:
             # Before the message goes out, so a failure here never leaves a
             # message the Shortcut does not hear about.
-            environment_id = t3_request("/.well-known/t3/environment")["environmentId"]
-            send_to_thread(text)
+            url = environment_thread_url()
         except urllib.error.HTTPError as error:
-            return self.reply(502, {"error": f"T3: {error.read().decode()[:500]}"})
-        except subprocess.CalledProcessError as error:
-            return self.reply(502, {"error": f"t3 thread send: {error.stderr[-500:]}"})
-        except subprocess.TimeoutExpired:
-            return self.reply(504, {"error": "t3 thread send timed out"})
+            return self.fail(502, f"T3 environment: {t3_error(error)}", url=APP_URL)
         except (OSError, KeyError, ValueError) as error:
-            return self.reply(502, {"error": f"T3: {error!r}"[:500]})
-        self.reply(200, {"text": text, "threadId": THREAD_ID, "url": thread_url(environment_id, THREAD_ID)})
+            return self.fail(502, f"T3 environment: {error!r}"[:500], url=APP_URL)
+        try:
+            send_to_thread(text)
+        except subprocess.CalledProcessError as error:
+            return self.fail(502, f"t3 thread send: {error.stderr[-500:]}", url=url)
+        except subprocess.TimeoutExpired:
+            return self.fail(504, "t3 thread send timed out", url=url)
+        self.reply(200, {"text": text, "threadId": THREAD_ID, "url": url})
 
 
 def install() -> None:

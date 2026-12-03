@@ -22,7 +22,9 @@ context.
    still busy, the message waits as its next turn; nothing is interrupted.
 4. The relay answers with JSON: `text`, `threadId` and `url`, a
    `t3code://threads/<environmentId>/<threadId>` link that opens the thread in
-   the T3 app.
+   the T3 app. On a failure it answers with `error`, the reason, and still a
+   `url`: the thread's, or `t3code://` to open the T3 app. The journal logs the
+   reason, with T3's status and message.
 
 A memo can be at most five minutes long; the relay cuts off the rest. The relay
 never starts a thread of its own.
@@ -75,15 +77,22 @@ To try the relay without installing it, run `./voice_relay.py`.
 
 ### 4. Make the Shortcut
 
-Create a Shortcut, for example "Talk to T3", with four actions:
+Create a Shortcut, for example "Talk to T3", with these actions:
 
 1. **Record Audio.** Set *Start Recording* to *Immediately* and *Finish
    Recording* to *On Tap*.
 2. **Get Contents of URL**, with the URL `http://<server>:48765/voice`. Set
    *Method* to *POST*, add the header `X-Relay-Secret` with your secret, set
-   *Request Body* to *File* and choose *Recorded Audio*.
-3. **Get Dictionary Value**: the value for the key `url` in *Contents of URL*.
-4. **Open URLs**, with the *Dictionary Value*.
+   *Request Body* to *File* and choose *Recorded Audio*. The action also
+   passes on the JSON of an error status.
+3. **Get Dictionary Value**: the value for the key `error` in *Contents of
+   URL*.
+4. **If** *Dictionary Value* *has any value*: **Show Notification** with the
+   *Dictionary Value*. End the If.
+5. **Get Dictionary Value**: the value for the key `url` in *Contents of URL*.
+6. **If** *Dictionary Value* *has any value*: **Open URLs** with the
+   *Dictionary Value*. *Otherwise*: **Show Notification** with *Contents of
+   URL*, the raw reply, for example when the relay is unreachable. End the If.
 
 Then start it in one of two ways:
 
@@ -92,8 +101,8 @@ Then start it in one of two ways:
   *Share* > *Add to Home Screen*. Tap the icon to talk to T3. This works on
   every iPhone, including models without an Action Button.
 
-On an error the relay answers with JSON with an `error` key, and step 3 finds
-no `url`. Add a temporary *Show Result* after step 2 to see the error.
+On an error you see the reason as a notification, and the Shortcut still
+opens the thread or the T3 app.
 
 ## Options
 
@@ -130,3 +139,8 @@ git pull && ./voice_relay.py install                # update
 journalctl --user -u voice-relay.service           # logs
 systemctl --user disable --now voice-relay.service  # stop
 ```
+
+## Tests
+
+`./test_voice_relay.py` runs the tests with the real ffmpeg and a fake T3
+server; it needs no `.env`.

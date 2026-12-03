@@ -11,3 +11,4 @@ works, how to set it up and its options are in [README.md](README.md).
 - `./voice_relay.py install` writes the systemd user unit; there is no unit
   file in the repo.
 - Secrets, tokens, thread ids and host names never go in git or in output.
+- `./test_voice_relay.py` runs the tests; run it after a change.
